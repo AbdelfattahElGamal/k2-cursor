@@ -1,26 +1,23 @@
 @K2WeatherApi_HostAddress = http://localhost:5080
-@ApiKey = k2-demo-api-key-change-me
 
-### Get weather forecast (Bearer API key)
-GET {{K2WeatherApi_HostAddress}}/api/weather?city=Cape%20Town&days=3
-Authorization: Bearer {{ApiKey}}
+### Health
+GET {{K2WeatherApi_HostAddress}}/health
 
-### Get weather by city
-GET {{K2WeatherApi_HostAddress}}/api/weather/Durban
-Authorization: Bearer {{ApiKey}}
-
-### Obtain JWT token
-POST {{K2WeatherApi_HostAddress}}/api/auth/token
+### Obtain Development JWT (DEV ONLY — production uses Keycloak token endpoint)
+POST {{K2WeatherApi_HostAddress}}/api/dev/token
 Content-Type: application/json
 
-{
-  "clientId": "k2-client",
-  "clientSecret": "k2-client-secret-change-me"
-}
+### Get complex nested weather report
+GET {{K2WeatherApi_HostAddress}}/api/weather?city=Cape%20Town&days=3
+Authorization: Bearer {{access_token}}
+
+### Get weather by city
+GET {{K2WeatherApi_HostAddress}}/api/weather/Durban?days=2
+Authorization: Bearer {{access_token}}
 
 ### Post workflow status from K2
 POST {{K2WeatherApi_HostAddress}}/api/workflow/status
-Authorization: Bearer {{ApiKey}}
+Authorization: Bearer {{access_token}}
 Content-Type: application/json
 
 {
@@ -38,4 +35,11 @@ Content-Type: application/json
 
 ### List received workflow statuses
 GET {{K2WeatherApi_HostAddress}}/api/workflow/status
-Authorization: Bearer {{ApiKey}}
+Authorization: Bearer {{access_token}}
+
+###
+# Production Keycloak token request (run against Keycloak, not this API):
+# POST https://keycloak.contoso.com/realms/k2/protocol/openid-connect/token
+# Content-Type: application/x-www-form-urlencoded
+#
+# grant_type=client_credentials&client_id=k2-rest-client&client_secret=***

@@ -1,33 +1,53 @@
 # K2 Weather API
 
-ASP.NET Core 8 Web API that exposes weather data to **K2** and accepts **workflow status** callbacks from K2. All business endpoints require a **Bearer token**.
+ASP.NET Core 8 Web API that returns a **complex nested weather object** to **K2**, accepts **workflow status** callbacks, and **validates Bearer JWTs issued by Keycloak**.
+
+K2 must obtain tokens from Keycloak (`client_credentials`). The API does not issue production tokens.
 
 ## Endpoints
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
-| `POST` | `/api/auth/token` | None | Issue a JWT using client credentials |
-| `GET` | `/api/weather?city=&days=` | Bearer | Multi-day weather forecast for K2 |
-| `GET` | `/api/weather/{city}` | Bearer | Current-day weather for a city |
-| `POST` | `/api/workflow/status` | Bearer | Receive workflow status from K2 |
-| `GET` | `/api/workflow/status` | Bearer | List received status updates (demo) |
+| `GET` | `/api/weather?city=&days=` | Keycloak Bearer JWT | Nested weather report for SmartForms |
+| `GET` | `/api/weather/{city}` | Keycloak Bearer JWT | Same report by city path |
+| `POST` | `/api/workflow/status` | Keycloak Bearer JWT | Receive workflow status from K2 |
+| `GET` | `/api/workflow/status` | Keycloak Bearer JWT | List received statuses (demo) |
+| `POST` | `/api/dev/token` | None (Development only) | Local Keycloak-shaped JWT for smoke tests |
 
-## Authentication
+## Nested weather shape (high level)
 
-Two Bearer modes are supported:
+```text
+WeatherReport
+├── location (city, region, country, coordinates, timezone)
+├── current (temperature, feelsLike, condition, wind, pressure, ...)
+├── forecast.days[] (daily temp, condition, precipitation, astronomy)
+├── alerts[]
+├── airQuality (index, category, pollutants)
+└── source
+```
 
-1. **Static API key** (simplest for K2 Rest Service Broker):
-   ```http
-   Authorization: Bearer k2-demo-api-key-change-me
-   ```
-2. **JWT** from `POST /api/auth/token` with `clientId` / `clientSecret`, then:
-   ```http
-   Authorization: Bearer eyJhbGciOiJIUzI1NiIs...
-   ```
+## Authentication (Keycloak)
 
-Configure credentials in `appsettings.json` under `Authentication` (change defaults before production).
+Production config:
 
-## Run locally
+```json
+"Authentication": {
+  "Keycloak": {
+    "Authority": "https://keycloak.contoso.com/realms/k2",
+    "Audience": "k2-weather-api",
+    "K2ClientId": "k2-rest-client",
+    "RequireHttpsMetadata": true
+  }
+}
+```
+
+K2 Rest Service Instance must use **OAuth 2.0 client credentials** against:
+
+`{Authority}/protocol/openid-connect/token`
+
+Optional local Keycloak: `docker compose -f docker-compose.keycloak.yml up -d` (imports `keycloak/k2-realm.json`).
+
+## Run locally (Development signing key)
 
 ```bash
 export PATH="$HOME/.dotnet:$PATH"
@@ -35,33 +55,21 @@ cd src/K2WeatherApi
 dotnet run --urls http://localhost:5080
 ```
 
-Open Swagger: http://localhost:5080/swagger
-
-## Sample requests
-
-**Weather**
-
 ```bash
+TOKEN=$(curl -s -X POST http://localhost:5080/api/dev/token | jq -r .access_token)
 curl -s http://localhost:5080/api/weather?city=Cape%20Town&days=3 \
-  -H "Authorization: Bearer k2-demo-api-key-change-me"
+  -H "Authorization: Bearer $TOKEN" | jq .
 ```
 
-**Workflow status from K2**
+Swagger: http://localhost:5080/swagger
 
-```bash
-curl -s -X POST http://localhost:5080/api/workflow/status \
-  -H "Authorization: Bearer k2-demo-api-key-change-me" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "processInstanceId": "12345",
-    "processName": "Leave Approval",
-    "status": "Completed",
-    "folio": "LA-2026-001",
-    "activityName": "Notify External System",
-    "comment": "Approved by manager"
-  }'
-```
+## K2 integration (full tutorial)
 
-## K2 integration
+See **[docs/K2-INTEGRATION.md](docs/K2-INTEGRATION.md)** for:
 
-See the full step-by-step guide: [docs/K2-INTEGRATION.md](docs/K2-INTEGRATION.md)
+- Architecture diagrams (Keycloak + K2 + API)
+- K2 theory (brokers, instances, SmartObjects, associations, method chaining, SmartForms, workflows)
+- Keycloak realm/client setup
+- Step-by-step Rest Service OAuth configuration
+- Parsing nested JSON with **method chaining** into a SmartForm
+- Workflow status callback

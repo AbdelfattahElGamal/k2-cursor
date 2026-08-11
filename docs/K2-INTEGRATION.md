@@ -1,364 +1,820 @@
-# Integrating the K2 Weather API with K2 Five / Nintex K2
+# K2 + Keycloak + Complex Weather API — Complete Integration Guide
 
-This guide explains how to connect this ASP.NET Core REST API to **K2** so that:
+This guide explains the full solution: a **complex nested weather JSON** API, **Keycloak-issued Bearer tokens** consumed by **K2**, token **validation** inside the ASP.NET Core API, and **method chaining** to populate a **SmartForm**.
 
-1. K2 can **call** the API to read weather information.
-2. K2 can **post** workflow status updates back to the API.
-3. All calls use a **Bearer token** (`Authorization: Bearer …`).
-
-The patterns below apply to **K2 Five** (on-prem / Azure) using Designer and Management. Concepts also map to Nintex Automation / K2 Cloud with REST service brokers where available.
+It also teaches the **K2 theory** behind every artifact you configure.
 
 ---
 
-## 1. Architecture overview
+## Table of contents
 
-```
-┌─────────────────────┐         Bearer token          ┌──────────────────────┐
-│  K2 Workflow /      │  ──── GET /api/weather ────►  │  K2 Weather API      │
-│  SmartObject /      │                               │  (ASP.NET Core)      │
-│  Rest Service       │  ◄─── JSON weather data ────  │                      │
-│                     │                               │                      │
-│                     │  ──── POST /api/workflow/ ──► │  Stores status       │
-│                     │         status                │  (in-memory demo)    │
-└─────────────────────┘                               └──────────────────────┘
-```
-
-**Recommended K2 path**
-
-| Step | K2 artifact | Role |
-|------|-------------|------|
-| 1 | Rest Service instance | Points at the API base URL + Bearer header |
-| 2 | SmartObjects | Generated from GET weather and POST status methods |
-| 3 | Workflow activities | SmartObject methods used in Server Events / Rest Service steps |
+1. [Solution architecture](#1-solution-architecture)
+2. [K2 theory — concepts explained](#2-k2-theory--concepts-explained)
+3. [Complex weather contract](#3-complex-weather-contract)
+4. [Keycloak setup (identity server)](#4-keycloak-setup-identity-server)
+5. [Weather API — validate Keycloak JWTs](#5-weather-api--validate-keycloak-jwts)
+6. [K2 step-by-step — Rest Service & OAuth](#6-k2-step-by-step--rest-service--oauth)
+7. [K2 step-by-step — SmartObjects for nested JSON](#7-k2-step-by-step--smartobjects-for-nested-json)
+8. [Method chaining to fill a SmartForm](#8-method-chaining-to-fill-a-smartform)
+9. [Workflow status callback](#9-workflow-status-callback)
+10. [End-to-end acceptance test](#10-end-to-end-acceptance-test)
+11. [Troubleshooting](#11-troubleshooting)
 
 ---
 
-## 2. Deploy and secure the API
+## 1. Solution architecture
 
-1. Host the API on IIS, Azure App Service, Kubernetes, or Kestrel behind a reverse proxy.
-2. Use **HTTPS** in production (required for Bearer tokens over the network).
-3. Change these values in configuration (environment variables or `appsettings`):
+### 1.1 What problem we solve
 
-| Setting | Purpose |
+| Need | How this solution addresses it |
+|------|--------------------------------|
+| K2 must not store long-lived static API keys for the weather API | K2 obtains a short-lived **access token** from **Keycloak** using **client credentials** |
+| The weather API must trust only Keycloak | API validates JWT **issuer**, **signature (JWKS)**, **lifetime**, and **audience / azp** |
+| Weather payload is rich (nested objects & lists) | API returns one **WeatherReport** root with nested `location`, `current`, `forecast`, `alerts`, `airQuality` |
+| SmartForm must show nested fields | K2 uses **SmartObject associations** + **method chaining** to load children and bind controls |
+
+### 1.2 Architecture diagram
+
+```mermaid
+flowchart LR
+  subgraph Users
+    U[End user browser]
+  end
+
+  subgraph K2_Platform["K2 Five / Nintex K2"]
+    SF[SmartForm]
+    WF[Workflow]
+    SO[SmartObjects]
+    RS[Rest Service Instance]
+    BR[Rest Service Broker / Service Type]
+  end
+
+  subgraph Identity["Keycloak Identity Provider"]
+    KC[Realm: k2]
+    TOK["/protocol/openid-connect/token"]
+    CERTS["/protocol/openid-connect/certs JWKS"]
+  end
+
+  subgraph API["ASP.NET Core Weather API"]
+    AUTH[JWT Bearer middleware]
+    WX["GET /api/weather"]
+    ST["POST /api/workflow/status"]
+  end
+
+  U --> SF
+  SF --> SO
+  WF --> SO
+  SO --> RS
+  RS --> BR
+
+  BR -->|"1. client_credentials"| TOK
+  KC --> TOK
+  TOK -->|"2. access_token JWT"| BR
+  BR -->|"3. Authorization: Bearer JWT"| WX
+  BR -->|"3. Authorization: Bearer JWT"| ST
+
+  AUTH -->|"4. fetch signing keys"| CERTS
+  AUTH --> WX
+  AUTH --> ST
+
+  WX -->|"5. nested WeatherReport JSON"| BR
+  BR --> SO
+  SO -->|"6. method chaining"| SF
+```
+
+### 1.3 Sequence — weather load on SmartForm
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor User
+  participant Form as K2 SmartForm
+  participant SO as SmartObjects
+  participant Rest as K2 Rest Service
+  participant KC as Keycloak
+  participant API as Weather API
+
+  User->>Form: Open form / click Load Weather
+  Form->>SO: Execute GetWeatherReport(city)
+  SO->>Rest: Invoke REST method
+  Rest->>KC: POST token (client_id + client_secret, grant_type=client_credentials)
+  KC-->>Rest: access_token (JWT)
+  Rest->>API: GET /api/weather?city=Cape Town<br/>Authorization: Bearer {JWT}
+  API->>KC: Validate via JWKS / OpenID metadata (cached)
+  API-->>Rest: 200 WeatherReport (nested JSON)
+  Rest-->>SO: Map JSON → SmartObject properties / associations
+  SO->>SO: Method chain Load Location, Current, ForecastDays, Alerts...
+  SO-->>Form: Bind controls (labels, list views)
+  Form-->>User: Show nested weather on the form
+```
+
+### 1.4 Trust boundaries
+
+1. **Keycloak** is the only token issuer K2 and the API trust for production.
+2. **K2 Rest Service** stores the Keycloak **client secret** (not the weather API secret).
+3. **Weather API** never mints production tokens; it only **validates** Keycloak JWTs.
+4. **SmartForms** never hold client secrets in the browser — server-side brokers call Keycloak and the API.
+
+---
+
+## 2. K2 theory — concepts explained
+
+Read this section before clicking through Management / Designer. Each term maps to a concrete step later.
+
+### 2.1 K2 platform layers
+
+| Layer | Theory | Why it matters here |
+|-------|--------|---------------------|
+| **K2 Server** | Runtime that executes workflows, SmartObject calls, and brokers | Must reach Keycloak and the Weather API over HTTPS |
+| **K2 Management** | Admin UI for service types, instances, SmartObjects, permissions | Where you register Rest + OAuth and generate SmartObjects |
+| **K2 Designer** | Authoring tool for workflows and SmartForms | Where you build method chains and bind form controls |
+| **K2 Workspace / Runtime forms** | End-user site that hosts SmartForms and worklist | Where users see the weather-filled form |
+
+### 2.2 Service Type (Broker)
+
+A **Service Type** (often called a **broker**) is a pluggable adapter that teaches K2 how to talk to an external technology (SQL, AD, REST, Mail, etc.).
+
+- The **Rest Service** service type knows HTTP verbs, URLs, headers, and JSON/XML serialization.
+- You rarely write broker code; you **configure** it.
+
+**Theory takeaway:** Brokers translate “SmartObject method execute” into “HTTP GET with Bearer token.”
+
+### 2.3 Service Instance
+
+A **Service Instance** is a configured copy of a service type pointing at a **specific system**.
+
+Examples:
+
+- Rest instance `K2WeatherApi` → `https://weather-api.contoso.com/`
+- Same service type could have another instance for a different API
+
+**Configuration stored on the instance typically includes:**
+
+- Base URL
+- Authentication mode (None / Static / OAuth 2.0 / custom headers)
+- Timeouts, serialization settings
+
+**Theory takeaway:** Instance = “which system” + “how to authenticate.” Methods = “which operations.”
+
+### 2.4 Service Object vs SmartObject
+
+| Concept | Meaning |
 |---------|---------|
-| `Authentication:ApiKey` | Static Bearer token for K2 (simplest) |
-| `Authentication:ClientId` / `ClientSecret` | Used to mint JWTs via `/api/auth/token` |
-| `Authentication:JwtSecret` | JWT signing key (min 32 characters) |
+| **Service Object** | Native shape exposed by the broker (raw REST methods discovered or defined) |
+| **SmartObject** | Business-facing abstraction over one or more service objects / methods |
 
-Example environment variables:
+SmartObjects add:
 
-```bash
-Authentication__ApiKey=your-long-random-secret
-Authentication__ClientId=k2-client
-Authentication__ClientSecret=your-client-secret
-Authentication__JwtSecret=your-32-plus-character-signing-key
-```
+- Friendly property names
+- Method bindings (`Load`, `List`, `Create`, `Execute`, …)
+- Associations to other SmartObjects
+- Security (who can execute which method)
 
-4. Confirm from a machine that can reach K2:
+**Theory takeaway:** Workflows and SmartForms should call **SmartObjects**, not raw service objects, so you can remount brokers without redesigning forms.
 
-```bash
-curl -i https://api.contoso.com/api/weather?city=Pretoria \
-  -H "Authorization: Bearer your-long-random-secret"
-```
+### 2.5 SmartObject methods
 
-You should receive `200` and a JSON array.
+Methods are operations, not just CRUD:
+
+| Method type | Typical use |
+|-------------|-------------|
+| **Load** | Read one item by key |
+| **List** | Return multiple items |
+| **Create / Save / Delete** | Persist |
+| **Execute** | Arbitrary operation (common for REST GET/POST) |
+
+For REST:
+
+- `GET /api/weather` → often an **Execute** or **List** method returning a complex type
+- `POST /api/workflow/status` → **Create** or **Execute**
+
+### 2.6 Properties, complex types, and associations
+
+Flat properties (`City`, `TemperatureC`) are easy. Nested JSON requires one of:
+
+1. **Flattening** in the broker (not ideal for deep trees)
+2. **Complex property types** on a SmartObject
+3. **Associations** — parent SmartObject related to child SmartObjects (`WeatherReport` → `Location`, `CurrentConditions`, `ForecastDay` list)
+
+**Associations** are the K2-native way to model nested objects and arrays for forms and method chaining.
+
+### 2.7 Method chaining
+
+**Method chaining** means: the output (or selected properties) of one SmartObject method becomes the input to the next method — automatically — so the form/workflow does not manually copy every field.
+
+Classic pattern on a SmartForm:
+
+1. Execute `WeatherReport.GetByCity(city)`
+2. Chain → `Location.Load` (from association)
+3. Chain → `CurrentConditions.Load`
+4. Chain → `ForecastDays.List`
+5. Chain → `Alerts.List`
+6. Controls are bound to each SmartObject’s properties
+
+**Theory takeaway:** Method chaining is how K2 hydrates a **graph** of SmartObjects from one user action, which is exactly what nested JSON needs.
+
+### 2.8 SmartForms
+
+A **SmartForm** is a UI definition bound to SmartObjects:
+
+- **Controls** bind to SmartObject properties
+- **Rules** (If / then) run on events (Form Initialize, Button Click, …)
+- Rules invoke SmartObject methods and can define **method chains**
+- **List Views** bind to list methods (forecast days, alerts)
+- **Views** are reusable sections; **Forms** compose views
+
+**Theory takeaway:** The form never calls Keycloak or HTTP directly; rules call SmartObjects; brokers do I/O.
+
+### 2.9 Workflows (processes)
+
+A **workflow** is a process definition with activities (steps), outcomes, and data fields.
+
+| Concept | Theory |
+|---------|--------|
+| **Process** | The definition |
+| **Process Instance** | One running case |
+| **Folio** | Business reference shown to users |
+| **Data Fields** | Process memory (text, number, SmartObject references, …) |
+| **Server Event** | Runs on the server (e.g. SmartObject execute) without a user |
+| **Client Event** | User task (form / worklist) |
+| **Line / Outcome** | Path taken after an activity |
+
+Weather load can be a **Server Event** before a user task, or a **form rule** when the user opens the form.
+
+### 2.10 Data fields vs SmartObject fields
+
+- **Process data fields** store values for the life of an instance.
+- **SmartObject fields** are live reads/writes against systems.
+
+Pattern used here:
+
+- Form textbox `City` → input to GetWeatherReport
+- Nested results stay on SmartObjects bound to controls (or copy selected values into process data fields if the workflow must decide later, e.g. `TemperatureC > 30`)
+
+### 2.11 Security in K2
+
+| Layer | Control |
+|-------|---------|
+| SmartObject permissions | Who may execute methods |
+| Form / process rights | Who may start or open |
+| Broker credentials | Service account / OAuth client secret |
+
+For this solution, the critical secret is the **Keycloak client secret** on the Rest Service Instance (or OAuth configuration), protected by K2 admins — not embedded in SmartForms.
+
+### 2.12 Rest + OAuth 2.0 in K2 (theory)
+
+OAuth 2.0 **Client Credentials** grant:
+
+1. Client authenticates to the authorization server (Keycloak) with `client_id` + `client_secret`
+2. Receives `access_token`
+3. Calls the resource server (Weather API) with `Authorization: Bearer {access_token}`
+
+K2 Rest brokers that support OAuth can:
+
+- Request tokens
+- Cache until expiry
+- Attach Bearer headers on each REST call
+
+That is mandatory for this architecture — **do not** paste a static weather API key into K2.
 
 ---
 
-## 3. Choose a Bearer token strategy for K2
+## 3. Complex weather contract
 
-### Option A — Static API key (recommended for first integration)
-
-K2 sends the same secret on every call:
+### 3.1 Endpoint
 
 ```http
-Authorization: Bearer your-long-random-secret
+GET /api/weather?city=Cape%20Town&days=3
+Authorization: Bearer {keycloak_access_token}
 ```
 
-**Pros:** Easy to configure in Rest Service Broker headers; no token refresh logic.  
-**Cons:** Shared secret must be rotated carefully; treat it like a password.
+Also: `GET /api/weather/{city}?days=3`
 
-### Option B — JWT via client credentials
-
-1. K2 (or a middleware) calls `POST /api/auth/token`:
+### 3.2 Nested JSON shape (abbreviated)
 
 ```json
 {
-  "clientId": "k2-client",
-  "clientSecret": "your-client-secret"
-}
-```
-
-2. Response:
-
-```json
-{
-  "accessToken": "eyJhbGciOiJIUzI1NiIs...",
-  "tokenType": "Bearer",
-  "expiresIn": 3600
-}
-```
-
-3. Subsequent K2 calls use `Authorization: Bearer {accessToken}`.
-
-**Pros:** Short-lived tokens.  
-**Cons:** Needs a token-acquisition step before each call (or caching until expiry). In classic K2 Rest brokers this is often done with a prior SmartObject method or custom code.
-
-For most K2 Rest Service Broker setups, **Option A** is the practical starting point.
-
----
-
-## 4. Register the REST service in K2 Management
-
-### 4.1 Create a Rest Service instance
-
-1. Open **K2 Management** → **Integration** → **Service Instances** (or Service Types → Rest Service).
-2. Ensure the **Rest Service** service type is registered (standard in K2 Five).
-3. Create a new **Service Instance**, for example:
-   - **Display Name:** `K2 Weather API`
-   - **System Name:** `K2WeatherApi`
-4. Set the **Base URI** to your API root, e.g. `https://api.contoso.com/`  
-   Do **not** include `/api/weather` here — only the host/base path.
-
-### 4.2 Configure authentication headers
-
-In the service instance authentication / HTTP headers section:
-
-| Header name | Header value |
-|-------------|--------------|
-| `Authorization` | `Bearer your-long-random-secret` |
-| `Content-Type` | `application/json` (usually set per method for POST) |
-| `Accept` | `application/json` |
-
-Notes:
-
-- Some Rest Service UIs have a dedicated **Bearer Token** / **OAuth** auth type. If available, select Bearer and paste the API key (without the `Bearer ` prefix if the UI adds it automatically).
-- If the UI only supports custom headers, use the full value `Bearer your-long-random-secret`.
-- Store secrets according to your security policy; avoid committing them to source control.
-
-### 4.3 Discover or define endpoints
-
-Depending on your K2 version you can:
-
-- Import an **OpenAPI / Swagger** document from `https://api.contoso.com/swagger/v1/swagger.json`, or
-- Manually add methods that map to the API routes below.
-
-#### Method 1 — Get weather forecast
-
-| Property | Value |
-|----------|-------|
-| HTTP verb | `GET` |
-| Relative URI | `/api/weather` |
-| Query parameters | `city` (string, optional), `days` (int, optional) |
-| Response | JSON array of weather objects |
-
-Example response property mapping:
-
-| JSON property | Suggested SmartObject property |
-|---------------|--------------------------------|
-| `date` | `Date` |
-| `temperatureC` | `TemperatureC` |
-| `temperatureF` | `TemperatureF` |
-| `summary` | `Summary` |
-| `city` | `City` |
-
-#### Method 2 — Get weather by city
-
-| Property | Value |
-|----------|-------|
-| HTTP verb | `GET` |
-| Relative URI | `/api/weather/{city}` |
-| Path parameter | `city` |
-| Response | Single weather object |
-
-#### Method 3 — Post workflow status
-
-| Property | Value |
-|----------|-------|
-| HTTP verb | `POST` |
-| Relative URI | `/api/workflow/status` |
-| Body | JSON (see schema below) |
-| Response | `201 Created` with confirmation payload |
-
-Request body schema:
-
-```json
-{
-  "processInstanceId": "string (required)",
-  "processName": "string (required)",
-  "status": "string (required)",
-  "folio": "string (optional)",
-  "activityName": "string (optional)",
-  "comment": "string (optional)",
-  "statusChangedAt": "2026-08-11T16:00:00Z (optional)",
-  "dataFields": {
-    "AnyField": "value"
+  "requestId": "a1b2c3...",
+  "retrievedAt": "2026-08-11T17:00:00Z",
+  "location": {
+    "city": "Cape Town",
+    "region": "Western Cape",
+    "country": "South Africa",
+    "coordinates": { "latitude": -33.9249, "longitude": 18.4241 },
+    "timezone": "Africa/Johannesburg"
+  },
+  "current": {
+    "temperature": { "celsius": 22, "fahrenheit": 71.6 },
+    "feelsLike": { "celsius": 21, "fahrenheit": 69.8 },
+    "humidityPercent": 65,
+    "condition": { "code": "partly_cloudy", "summary": "Partly cloudy", "icon": "https://..." },
+    "wind": { "speedKph": 18, "speedMph": 11.2, "direction": "SE", "gustKph": 28 },
+    "pressure": { "hPa": 1013, "inches": 29.91 },
+    "visibilityKm": 10,
+    "uvIndex": 6,
+    "observedAt": "2026-08-11T16:40:00Z"
+  },
+  "forecast": {
+    "days": [
+      {
+        "date": "2026-08-12",
+        "temperature": { "minCelsius": 14, "maxCelsius": 24, "minFahrenheit": 57.2, "maxFahrenheit": 75.2 },
+        "condition": { "code": "cloudy", "summary": "Cloudy", "icon": "https://..." },
+        "precipitation": { "probabilityPercent": 20, "amountMm": 0.5 },
+        "astronomy": { "sunrise": "06:42", "sunset": "18:15", "moonPhase": "Waxing Crescent" }
+      }
+    ]
+  },
+  "alerts": [
+    {
+      "severity": "Moderate",
+      "title": "High Humidity Advisory",
+      "description": "Elevated humidity may affect outdoor work comfort.",
+      "startsAt": "2026-08-11T17:00:00Z",
+      "endsAt": "2026-08-12T05:00:00Z"
+    }
+  ],
+  "airQuality": {
+    "index": 42,
+    "category": "Good",
+    "pollutants": { "pm25": 12.1, "pm10": 20.5, "ozone": 30.0 }
+  },
+  "source": {
+    "provider": "K2WeatherApi",
+    "attribution": "Demo nested weather payload for K2 SmartForms"
   }
 }
 ```
 
+### 3.3 How nesting maps to SmartObjects
+
+| JSON path | SmartObject (suggested name) | Cardinality |
+|-----------|------------------------------|-------------|
+| `$` | `SO Weather Report` | 1 |
+| `$.location` | `SO Weather Location` | 1 |
+| `$.location.coordinates` | `SO Geo Coordinates` | 1 |
+| `$.current` | `SO Current Conditions` | 1 |
+| `$.current.temperature` | `SO Temperature Reading` | 1 (also reused for feelsLike) |
+| `$.current.condition` | `SO Weather Condition` | 1 |
+| `$.current.wind` | `SO Wind Info` | 1 |
+| `$.forecast.days[]` | `SO Forecast Day` | many |
+| `$.alerts[]` | `SO Weather Alert` | many |
+| `$.airQuality` | `SO Air Quality` | 1 |
+| `$.airQuality.pollutants` | `SO Pollutant Levels` | 1 |
+
+Root associations:
+
+```
+SO Weather Report
+  ├── Location        → SO Weather Location
+  │     └── Coordinates → SO Geo Coordinates
+  ├── Current         → SO Current Conditions
+  │     ├── Temperature / FeelsLike → SO Temperature Reading
+  │     ├── Condition → SO Weather Condition
+  │     ├── Wind → SO Wind Info
+  │     └── Pressure → SO Pressure Info
+  ├── ForecastDays    → SO Forecast Day (list)
+  ├── Alerts          → SO Weather Alert (list)
+  ├── AirQuality      → SO Air Quality
+  └── Source          → SO Weather Source
+```
+
 ---
 
-## 5. Generate SmartObjects
+## 4. Keycloak setup (identity server)
 
-1. In K2 Management, open the Rest Service instance → **Generate SmartObjects** (or create them from the service object methods).
-2. Create SmartObjects such as:
-   - `SO Weather Forecast` → method `GetWeather` (list)
-   - `SO Weather By City` → method `GetByCity` (read)
-   - `SO Workflow Status` → method `PostStatus` (create / execute)
-3. Test each SmartObject method from **SmartObject Tester** / Management before using them in a workflow.
+K2 **must** obtain Bearer tokens from Keycloak. The Weather API **validates** those tokens.
 
-**SmartObject Tester checklist**
+### 4.1 Components to create in Keycloak
 
-- [ ] Call `GetWeather` with `city=Cape Town`, `days=3` → returns rows.
-- [ ] Call without `Authorization` configured → expect failure (`401`).
-- [ ] Call `PostStatus` with sample JSON → returns success / created id.
-- [ ] Confirm API logs show the received process instance and status.
+| Artifact | Value (example) | Purpose |
+|----------|-----------------|---------|
+| Realm | `k2` | Isolation boundary for clients & users |
+| Confidential client | `k2-rest-client` | Used by K2 Rest Service (client credentials) |
+| Client secret | (generated) | Stored only in K2 service instance / secret store |
+| Audience client / mapper | `k2-weather-api` | Appears in JWT `aud` so the API accepts the token |
+| Service account | enabled on `k2-rest-client` | Required for client credentials grant |
+
+### 4.2 Step-by-step — Keycloak Admin Console
+
+1. Open Keycloak Admin Console → create realm **`k2`** (or import `keycloak/k2-realm.json`).
+2. **Clients → Create client**
+   - Client ID: `k2-rest-client`
+   - Client authentication: **On** (confidential)
+   - Authentication flow: disable Standard Flow; enable **Service accounts roles**
+3. **Credentials** tab → copy **Client secret**.
+4. **Client scopes / Protocol mappers** → add **Audience** mapper:
+   - Included Client Audience: `k2-weather-api`
+   - Add to access token: **On**
+5. Create client `k2-weather-api` as a resource indicator (public is fine; it mainly exists for audience mapping), or rely on the audience mapper alone.
+6. Note the realm issuer URL:
+
+```text
+https://keycloak.contoso.com/realms/k2
+```
+
+OpenID metadata:
+
+```text
+https://keycloak.contoso.com/realms/k2/.well-known/openid-configuration
+```
+
+Token endpoint:
+
+```text
+https://keycloak.contoso.com/realms/k2/protocol/openid-connect/token
+```
+
+### 4.3 Test token issuance (from a jump host)
+
+```bash
+curl -s -X POST "https://keycloak.contoso.com/realms/k2/protocol/openid-connect/token" \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  -d "grant_type=client_credentials" \
+  -d "client_id=k2-rest-client" \
+  -d "client_secret=YOUR_SECRET" | jq .
+```
+
+Confirm the access token payload (`jq -R 'split(".") | .[1] | @base64d | fromjson'`) contains:
+
+- `iss` = `https://keycloak.contoso.com/realms/k2`
+- `aud` includes `k2-weather-api` **or** `azp` = `k2-rest-client`
+- `exp` in the future
+
+### 4.4 Local Keycloak (optional)
+
+```bash
+docker compose -f docker-compose.keycloak.yml up -d
+```
+
+Then point the API `Authentication:Keycloak:Authority` to `http://localhost:8080/realms/k2` and set `RequireHttpsMetadata` to `false` for local HTTP.
 
 ---
 
-## 6. Use the API inside a K2 workflow
+## 5. Weather API — validate Keycloak JWTs
 
-### 6.1 Consume weather data (K2 → API)
+### 5.1 Configuration
 
-Typical pattern: a **Server Event** (or REST / SmartObject step) that loads weather into process data fields.
-
-1. Create process data fields, for example:
-   - `City` (Text)
-   - `WeatherSummary` (Text)
-   - `TemperatureC` (Number)
-2. In the workflow, add a **SmartObject method** step:
-   - SmartObject: `SO Weather By City`
-   - Method: `GetByCity`
-   - Input: map `city` ← `City` data field (or a form control)
-3. Map outputs:
-   - `Summary` → `WeatherSummary`
-   - `TemperatureC` → `TemperatureC`
-4. Downstream steps (email, approval form, decision) can use those fields.
-
-**Example business use:** a facilities workflow that chooses HVAC settings or outdoor work approval based on temperature.
-
-### 6.2 Push workflow status to the API (K2 → API POST)
-
-Typical pattern: after an approval or at process completion, notify an external system.
-
-1. Create a Server Event / SmartObject step after the activity whose status you want to publish (e.g. after “Manager Approval” or on the End step).
-2. Call `SO Workflow Status` → `PostStatus`.
-3. Map inputs from K2 system / data fields:
-
-| API field | Suggested K2 source |
-|-----------|---------------------|
-| `processInstanceId` | Process Instance ID (system field) |
-| `processName` | Process Name / hard-coded name |
-| `status` | Literal `Completed` / `Approved` / activity outcome |
-| `folio` | Folio |
-| `activityName` | Current activity name or literal |
-| `comment` | Approver comment data field |
-| `dataFields` | Optional map of extra process data |
-
-4. Handle errors: configure the step to retry or route to an Error activity if the HTTP call fails (network / `401` / `500`).
-
-### 6.3 Example JSON body built in K2
-
-If you use a raw REST step with a string template:
+Production `appsettings` (or environment variables):
 
 ```json
 {
-  "processInstanceId": "[ProcessInstanceID]",
-  "processName": "[ProcessName]",
-  "status": "Completed",
-  "folio": "[Folio]",
-  "activityName": "Notify External System",
-  "comment": "[ApprovalComment]",
-  "dataFields": {
-    "Requester": "[Originator]",
-    "Outcome": "[Outcome]"
+  "Authentication": {
+    "Keycloak": {
+      "Authority": "https://keycloak.contoso.com/realms/k2",
+      "Audience": "k2-weather-api",
+      "K2ClientId": "k2-rest-client",
+      "RequireHttpsMetadata": true
+    }
   }
 }
 ```
 
-Replace bracketed tokens with your designer’s expression / data field syntax.
+Environment variable form:
+
+```bash
+Authentication__Keycloak__Authority=https://keycloak.contoso.com/realms/k2
+Authentication__Keycloak__Audience=k2-weather-api
+Authentication__Keycloak__K2ClientId=k2-rest-client
+```
+
+### 5.2 What the API validates
+
+| Check | Source |
+|-------|--------|
+| Signature | Keycloak JWKS (`/protocol/openid-connect/certs`) via OpenID metadata |
+| Issuer (`iss`) | Must equal Authority realm URL |
+| Lifetime (`exp` / `nbf`) | Token not expired |
+| Audience | `aud` contains `k2-weather-api` **or** `azp`/`client_id` matches K2 client |
+
+On success, controllers run (`[Authorize]`). On failure → **401**.
+
+### 5.3 Development smoke testing without Keycloak
+
+`appsettings.Development.json` enables `AllowDevelopmentSigningKey` and `POST /api/dev/token` issues a **Keycloak-shaped** JWT for local curls only.
+
+**Production K2 must never call `/api/dev/token`.** K2 must call Keycloak.
 
 ---
 
-## 7. Forms and SmartForms (optional)
+## 6. K2 step-by-step — Rest Service & OAuth
 
-- Bind a **Dropdown / Text box** for City on a SmartForm.
-- On form load or button click, execute the Weather SmartObject and display `Summary` and `TemperatureC`.
-- Keep the Bearer token **only** on the server-side Rest Service instance — never embed the API key in browser JavaScript.
+### Step A — Prerequisites
+
+1. Weather API deployed on HTTPS.
+2. Keycloak realm/clients ready; client secret available.
+3. From the **K2 server**, verify DNS/TLS to Keycloak and the API (`Test-NetConnection` / `curl`).
+
+### Step B — Register / open Rest Service Type
+
+1. Open **K2 Management**.
+2. Go to **Integration → Service Types** (wording varies by version).
+3. Ensure **Rest Service** is registered. If missing, install/register the Rest broker per your K2 version docs.
+
+### Step C — Create Service Instance
+
+1. **Integration → Service Instances → New**.
+2. Service Type: **Rest Service**.
+3. Display Name: `Weather API (Keycloak)`.
+4. System Name: `WeatherApiKeycloak`.
+5. Base URL: `https://weather-api.contoso.com/` (no method path).
+
+### Step D — Force OAuth 2.0 Client Credentials against Keycloak
+
+Exact UI labels vary by K2 Five version. Goal: **every** call to the Weather API must first obtain a Keycloak token.
+
+Configure authentication on the instance:
+
+| Setting | Value |
+|---------|-------|
+| Auth type | OAuth 2.0 / OAuth Client Credentials |
+| Token URL | `https://keycloak.contoso.com/realms/k2/protocol/openid-connect/token` |
+| Client ID | `k2-rest-client` |
+| Client Secret | *(from Keycloak)* |
+| Scope | (optional) leave empty or as required by your realm |
+| Token placement | Authorization header, Bearer |
+
+If your Rest broker version only supports **static headers**, you **cannot** meet the “force Keycloak” requirement with a pasted JWT (it expires). Prefer:
+
+- Built-in OAuth on the Rest instance, or
+- A small **token broker / gateway** in front of the API, or
+- K2 **OAuth resource** / authentication broker features available in your build
+
+**Do not** configure a static long-lived weather API key for this solution.
+
+### Step E — Define REST methods
+
+#### Method: GetWeatherReport
+
+| Field | Value |
+|-------|-------|
+| HTTP verb | GET |
+| Relative URL | `/api/weather` |
+| Query | `city` (string), `days` (int) |
+| Response | JSON object (complex) |
+
+#### Method: GetWeatherReportByCity
+
+| Field | Value |
+|-------|-------|
+| HTTP verb | GET |
+| Relative URL | `/api/weather/{city}` |
+| Path | `city` |
+| Query | `days` |
+
+#### Method: PostWorkflowStatus
+
+| Field | Value |
+|-------|-------|
+| HTTP verb | POST |
+| Relative URL | `/api/workflow/status` |
+| Body | JSON from SmartObject properties |
+
+### Step F — Import OpenAPI (optional)
+
+If your broker supports Swagger import:
+
+```text
+https://weather-api.contoso.com/swagger/v1/swagger.json
+```
+
+Then still attach **Keycloak OAuth** at the instance level.
+
+### Step G — Test from Management
+
+Use the instance test tool to call `GetWeatherReport` with `city=Cape Town`.
+
+- **401** → token URL/secret/audience mismatch
+- **200** + nested JSON → proceed to SmartObjects
 
 ---
 
-## 8. Network and security checklist
+## 7. K2 step-by-step — SmartObjects for nested JSON
 
-| Item | Guidance |
-|------|----------|
-| Connectivity | K2 server must resolve and reach the API host (firewall, NSG, proxy). |
-| TLS | Prefer HTTPS; install trusted certificates on K2 hosts if using private CA. |
-| CORS | Not required for server-side K2 Rest calls (browser CORS only). |
-| Auth failures | `401` usually means missing/wrong Bearer token in the service instance. |
-| Payload size | Keep `dataFields` small; avoid attaching large documents in the status POST. |
-| Idempotency | This demo stores every POST; production APIs may key on `processInstanceId` + `status`. |
-| Secrets | Rotate `ApiKey` / client secrets periodically; update the K2 service instance header. |
+### Step H — Generate or design SmartObjects
+
+1. From the service instance, **Generate SmartObjects** (or create manually).
+2. Create the parent: **`SO Weather Report`**.
+3. Create children listed in [§3.3](#33-how-nesting-maps-to-smartobjects).
+4. On the parent, add **associations**:
+   - One-to-one: Location, Current, AirQuality, Source
+   - One-to-many: ForecastDays, Alerts
+
+### Step I — Map JSON paths to properties
+
+Example mappings for `SO Current Conditions`:
+
+| SmartObject property | JSON path |
+|----------------------|-----------|
+| HumidityPercent | `current.humidityPercent` |
+| UvIndex | `current.uvIndex` |
+| VisibilityKm | `current.visibilityKm` |
+| ObservedAt | `current.observedAt` |
+
+Example for `SO Temperature Reading` (bound twice — temperature & feelsLike):
+
+| Property | JSON path (temperature) |
+|----------|-------------------------|
+| Celsius | `current.temperature.celsius` |
+| Fahrenheit | `current.temperature.fahrenheit` |
+
+For list types (`SO Forecast Day`):
+
+| Property | JSON path |
+|----------|-----------|
+| Date | `forecast.days[].date` |
+| MinCelsius | `forecast.days[].temperature.minCelsius` |
+| MaxCelsius | `forecast.days[].temperature.maxCelsius` |
+| Summary | `forecast.days[].condition.summary` |
+| PrecipProbability | `forecast.days[].precipitation.probabilityPercent` |
+| Sunrise | `forecast.days[].astronomy.sunrise` |
+
+Broker JSONPath / property mapping UIs differ; the principle is: **each nested object becomes a SmartObject; arrays become list methods.**
+
+### Step J — Parent Execute method
+
+On `SO Weather Report`:
+
+- Method **GetByCity** (Execute)
+- Inputs: `City`, `Days`
+- On success, K2 should populate the parent and make associated children loadable
+
+Some Rest brokers auto-build a single “complex” SmartObject. If nested children are not auto-associated, create **Load** methods on children that accept `RequestId` (or another correlation key) — or use **method chaining** with property mapping from the parent execute result into child Load inputs.
+
+Practical pattern when the broker returns one big JSON object into one SmartObject with **complex properties**:
+
+- Prefer exposing nested sections as **associated SmartObjects** for clean form binding
+- If stuck with one SmartObject, use **dot notation / complex property paths** in control bindings where supported
 
 ---
 
-## 9. Troubleshooting
+## 8. Method chaining to fill a SmartForm
+
+This is the core UX pattern.
+
+### 8.1 Form layout (suggested)
+
+| Area | Controls | Bound SmartObject |
+|------|----------|-------------------|
+| Header | City textbox, Days textbox, **Load Weather** button | Inputs only |
+| Location | City, Region, Country, Lat, Lon, Timezone labels | `SO Weather Location` / coordinates |
+| Current | Temp C/F, Feels like, Humidity, Summary, Wind, UV | `SO Current Conditions` (+ children) |
+| Forecast | List View | `SO Forecast Day` |
+| Alerts | List View | `SO Weather Alert` |
+| Air quality | Index, Category, PM2.5, PM10, Ozone | `SO Air Quality` |
+
+### 8.2 Step-by-step — create the SmartForm
+
+1. Open **K2 Designer** → **New SmartForm** (or View + Form).
+2. Add controls as in the table above.
+3. Add SmartObject data sources:
+   - `SO Weather Report`
+   - `SO Weather Location`
+   - `SO Current Conditions`
+   - `SO Forecast Day`
+   - `SO Weather Alert`
+   - `SO Air Quality`
+4. Bind labels/list views to the corresponding properties.
+
+### 8.3 Step-by-step — rule with method chaining
+
+Create a rule on **Load Weather** (Button Click) **or** **Form Initialize**:
+
+**Rule name:** `Load Nested Weather`
+
+**Actions (order matters):**
+
+1. **Execute** `SO Weather Report` → method `GetByCity`
+   - Map input `City` ← Form control `txtCity`
+   - Map input `Days` ← Form control `txtDays`
+2. **Configure method chaining / subsequent methods** (wording: “Add method”, “Chain”, “Then execute”):
+
+| # | SmartObject | Method | Input mapping from previous result |
+|---|-------------|--------|------------------------------------|
+| 2 | `SO Weather Location` | Load | `RequestId` ← Report.RequestId **or** map complex `Location` object if broker pushes association automatically |
+| 3 | `SO Current Conditions` | Load | Same correlation / association |
+| 4 | `SO Forecast Day` | List | Filter by `RequestId` / association |
+| 5 | `SO Weather Alert` | List | Filter by `RequestId` / association |
+| 6 | `SO Air Quality` | Load | Association from report |
+
+3. **Then** (optional) show a success message.
+
+**Theory:** One user click → one chained rule → parent REST call (Keycloak token acquired by broker) → child SmartObjects hydrated → bound controls refresh.
+
+### 8.4 Visual chain
+
+```text
+[Button: Load Weather]
+        │
+        ▼
+GetByCity(city, days)     ── REST + Keycloak Bearer ──►  Weather API
+        │
+        ├──► Load Location ──────────► lblCity, lblCountry, lblLat, lblLon
+        ├──► Load Current ───────────► lblTempC, lblHumidity, lblSummary, lblWind
+        ├──► List ForecastDays ──────► ListView Forecast
+        ├──► List Alerts ────────────► ListView Alerts
+        └──► Load AirQuality ────────► lblAqi, lblAqiCategory, lblPm25
+```
+
+### 8.5 If your K2 build auto-populates associations
+
+Some Rest + SmartObject generators populate child associations when the parent Execute returns nested JSON. In that case:
+
+1. Still execute **only** `GetByCity` on the parent.
+2. Method chain **Load** on each association (no extra HTTP calls if data is already in the SmartObject graph).
+3. Bind controls to associated property paths.
+
+If each Load triggers another HTTP call, redesign so **one** REST method returns the full tree and children are **in-memory associations** — preferred for performance.
+
+### 8.6 Binding examples
+
+| Control | Binding |
+|---------|---------|
+| `lblTempC` | `SO Current Conditions.Temperature.Celsius` (or flattened `TemperatureCelsius`) |
+| `lblSummary` | `SO Current Conditions.Condition.Summary` |
+| Forecast List View | Data source `SO Forecast Day`; columns Date, MinCelsius, MaxCelsius, Summary |
+| Alerts List View | Data source `SO Weather Alert`; columns Severity, Title, EndsAt |
+
+### 8.7 Workflow alternative (Server Event chain)
+
+Instead of a form button:
+
+1. Process data field `City`
+2. Server Event activity: execute `SO Weather Report.GetByCity`
+3. Following Server Events or a single multi-method Server Event: chain Loads/Lists
+4. Copy `Current.Temperature.Celsius` into process data field `TempC` for line rules
+5. Client Event shows the SmartForm already populated from SmartObject / data fields
+
+---
+
+## 9. Workflow status callback
+
+### 9.1 Purpose
+
+After approval (or on complete), K2 posts status to the API using the **same Keycloak Bearer** mechanism.
+
+```http
+POST /api/workflow/status
+Authorization: Bearer {keycloak_access_token}
+Content-Type: application/json
+```
+
+### 9.2 Step-by-step
+
+1. SmartObject `SO Workflow Status` → method `PostStatus` (Create/Execute).
+2. In the workflow, after the approval activity, add a **Server Event**.
+3. Execute `PostStatus` with mappings:
+
+| API field | K2 source |
+|-----------|-----------|
+| processInstanceId | System: Process Instance ID |
+| processName | Process name / constant |
+| status | Outcome or literal `Completed` |
+| folio | Folio |
+| activityName | Activity name |
+| comment | Approver comment data field |
+
+4. On HTTP failure, route to an error activity / retry.
+
+---
+
+## 10. End-to-end acceptance test
+
+| # | Action | Expected |
+|---|--------|----------|
+| 1 | Client credentials against Keycloak | `access_token` returned |
+| 2 | `GET /api/weather` with that token | `200` + nested JSON |
+| 3 | Same GET without token | `401` |
+| 4 | K2 Rest test method GetWeatherReport | `200` (broker fetches Keycloak token) |
+| 5 | SmartForm Load Weather for Cape Town | Location, current, forecast list, AQI populated |
+| 6 | Complete test workflow | `POST /api/workflow/status` stored; visible via `GET /api/workflow/status` |
+
+---
+
+## 11. Troubleshooting
 
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
-| `401 Unauthorized` | Missing or wrong Bearer token | Check `Authorization` header on the Rest Service instance |
-| `404 Not Found` | Wrong base URI or relative path | Base URI should be host only; method path `/api/weather` |
-| `400 Bad Request` on POST | Missing required fields | Ensure `processInstanceId`, `processName`, `status` are mapped |
-| Timeout | Network / DNS / TLS | Test with `curl` from the K2 server |
-| Empty SmartObject result | JSON property name mismatch | Align property names/casing with the API JSON |
-| Works in Swagger, fails in K2 | Header not applied to instance | Re-save auth headers; regenerate SmartObjects if needed |
-
-**Server-side verification**
-
-```bash
-# Should succeed
-curl -s -o /dev/null -w "%{http_code}\n" \
-  https://api.contoso.com/api/weather \
-  -H "Authorization: Bearer your-long-random-secret"
-
-# Should return 401
-curl -s -o /dev/null -w "%{http_code}\n" \
-  https://api.contoso.com/api/weather
-```
+| K2 401 from API | Token missing/invalid | Verify OAuth token URL, client secret, audience mapper |
+| API 401 while curl with Keycloak token works | Audience mismatch | Ensure `aud`=`k2-weather-api` or `azp`=`k2-rest-client`; align API settings |
+| Token request fails from K2 | Network/TLS to Keycloak | Fix DNS, proxy, certificate trust on K2 server |
+| Nested fields empty on form | No association / chain | Add associations; chain Load/List after parent Execute; fix JSON path maps |
+| Forecast List View empty | Array not mapped to list method | Map `forecast.days[]` to `SO Forecast Day` List |
+| Works in Swagger with `/api/dev/token` but not from K2 | K2 still using static header or wrong token URL | Force Keycloak client credentials on Rest instance |
+| Clock skew 401 | Server time drift | Sync NTP on K2, Keycloak, API hosts |
 
 ---
 
-## 10. End-to-end acceptance scenario
+## Quick reference
 
-1. Start or deploy the API with a known API key.
-2. Register Rest Service + SmartObjects in K2.
-3. Start a test workflow that:
-   - Reads weather for a city into data fields.
-   - Completes an approval.
-   - Posts status `Completed` to `/api/workflow/status`.
-4. Call `GET /api/workflow/status` (with Bearer token) and confirm the K2 instance appears.
-5. Confirm weather values appear on the form or in an email step.
+| Item | Value |
+|------|-------|
+| Keycloak token URL | `{Authority}/protocol/openid-connect/token` |
+| Grant | `client_credentials` |
+| K2 client | `k2-rest-client` |
+| API audience | `k2-weather-api` |
+| Weather GET | `/api/weather?city={city}&days={days}` |
+| Status POST | `/api/workflow/status` |
+| Form pattern | Parent Execute → chained Load/List → bind controls |
 
----
-
-## 11. Production hardening suggestions
-
-- Replace the in-memory `WorkflowStatusStore` with SQL Server / Cosmos DB / etc.
-- Move secrets to Azure Key Vault, Kubernetes secrets, or environment variables.
-- Add request logging / Application Insights correlated by `processInstanceId`.
-- Consider mutual TLS or IP allow-listing between K2 and the API in addition to Bearer auth.
-- Version the API (`/api/v1/...`) before publishing many SmartObjects.
-
----
-
-## Quick reference — API contract for K2 builders
-
-**GET** `/api/weather?city={city}&days={days}`  
-Header: `Authorization: Bearer {token}`  
-Returns: array of `{ date, temperatureC, temperatureF, summary, city }`
-
-**POST** `/api/workflow/status`  
-Header: `Authorization: Bearer {token}`  
-Body: `{ processInstanceId, processName, status, folio?, activityName?, comment?, statusChangedAt?, dataFields? }`  
-Returns: `201` with stored confirmation including `id` and `receivedAt`
+For local API-only smoke tests without Keycloak, see README (`POST /api/dev/token` in Development). **Production K2 always uses Keycloak.**
