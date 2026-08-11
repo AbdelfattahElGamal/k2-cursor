@@ -9,7 +9,7 @@ It also teaches the **K2 theory** behind every artifact you configure.
 ## Table of contents
 
 1. [Solution architecture](#1-solution-architecture)
-2. [K2 theory — concepts explained](#2-k2-theory--concepts-explained)
+2. [K2 theory — concepts explained](#2-k2-theory--concepts-explained) (includes [SmartObject references](#213-smartobject-references-detailed))
 3. [Complex weather contract](#3-complex-weather-contract)
 4. [Keycloak setup (identity server)](#4-keycloak-setup-identity-server)
 5. [Weather API — validate Keycloak JWTs](#5-weather-api--validate-keycloak-jwts)
@@ -276,6 +276,232 @@ K2 Rest brokers that support OAuth can:
 - Attach Bearer headers on each REST call
 
 That is mandatory for this architecture — **do not** paste a static weather API key into K2.
+
+### 2.13 SmartObject references (detailed)
+
+A **SmartObject reference** is a typed pointer to a SmartObject instance (its identity / key properties), not a full copy of every property value. K2 uses references so workflows and forms can **keep pointing at the same business object** across activities, rules, and associations without re-fetching or duplicating large payloads.
+
+Think of it like an object reference in code:
+
+```text
+// Conceptual — not C#
+WeatherReport report = GetByCity("Cape Town");  // loads data
+WeatherReport ref = report;                     // reference to same instance
+string city = ref.Location.City;                // read through the reference
+```
+
+In K2 you create a process (or form) **data field** whose type is **SmartObject** / **SmartObject Reference**, then assign it after a Load/Execute.
+
+#### Why references exist
+
+| Without references | With references |
+|--------------------|-----------------|
+| Copy `RequestId`, `City`, `TempC`, … into many Text data fields | Store one `WeatherReportRef` and read nested properties when needed |
+| Easy to get out of sync after another Load | One pointer; reload updates the same logical object |
+| Hard to pass nested graphs between activities | Pass the parent reference; children stay reachable via associations |
+
+#### Three places you meet “references”
+
+1. **Process data field (SmartObject Reference)** — workflow memory holds a pointer to `SO Weather Report`.
+2. **Form data source / control binding** — controls bind through a SmartObject reference on the form.
+3. **Association reference** — parent SmartObject holds references to child SmartObjects (`Location`, `Current`, list of `ForecastDay`).
+
+---
+
+#### Example A — Workflow data field reference
+
+**Setup**
+
+| Data field | Type |
+|------------|------|
+| `City` | Text |
+| `WeatherReportRef` | SmartObject Reference → `SO Weather Report` |
+| `DecisionTempC` | Number (optional copy for line rules) |
+
+**Server Event 1 — Load weather**
+
+1. Execute `SO Weather Report.GetByCity`
+   - Input: `City` ← `City` data field
+2. **Assign to reference:** set `WeatherReportRef` ← returned SmartObject (the reference assignment)
+
+**Server Event 2 — later in the process (no second HTTP call required if data is still in context)**
+
+- Read `WeatherReportRef.Current.Temperature.Celsius`
+- Or copy into `DecisionTempC` for a simpler line rule: `DecisionTempC >= 30`
+
+**Client Event — SmartForm**
+
+- Form parameter / data field: `WeatherReportRef`
+- Controls bind to:
+  - `WeatherReportRef.Location.City`
+  - `WeatherReportRef.Current.Condition.Summary`
+  - List view: `WeatherReportRef.ForecastDays`
+
+```text
+[Start]
+   │  City = "Cape Town"
+   ▼
+[Server Event: GetByCity] ──► WeatherReportRef  (SmartObject Reference)
+   │
+   ▼
+[Server Event: Evaluate heat policy]
+   │  use WeatherReportRef.Current.Temperature.Celsius
+   ▼
+[Client Event: Review Weather Form]
+      binds controls to WeatherReportRef.*
+```
+
+**Mapping example (conceptual)**
+
+| Target | Source |
+|--------|--------|
+| `WeatherReportRef` (SO Reference) | Result of `GetByCity` |
+| `DecisionTempC` | `WeatherReportRef` → `Current` → `Temperature` → `Celsius` |
+
+---
+
+#### Example B — Form-only reference (no workflow yet)
+
+On the SmartForm:
+
+1. Add data source `SO Weather Report` (this is the form’s SmartObject reference).
+2. Button rule:
+
+```text
+Execute GetByCity(txtCity, txtDays)
+  └─ result populates the form's Weather Report reference
+Then chain:
+  Load Location      (via association on the same reference)
+  Load Current
+  List ForecastDays
+  List Alerts
+  Load AirQuality
+```
+
+3. Control bindings use the **same form reference**:
+
+| Control | Binding through reference |
+|---------|--------------------------|
+| `lblCity` | `SO Weather Report` → `Location` → `City` |
+| `lblTempC` | `SO Weather Report` → `Current` → `Temperature` → `Celsius` |
+| `lblSummary` | `SO Weather Report` → `Current` → `Condition` → `Summary` |
+| Forecast List View | `SO Weather Report` → `ForecastDays` (list association) |
+
+You do **not** create separate unbound SmartObjects for each label; you navigate properties **through the reference**.
+
+---
+
+#### Example C — Parent reference + child association references
+
+After `GetByCity` returns nested JSON, K2 can materialize:
+
+```text
+WeatherReportRef                    ← parent SmartObject reference
+  ├── .Location        → LocationRef     (1:1 association reference)
+  │     └── .Coordinates → GeoRef
+  ├── .Current         → CurrentRef
+  │     ├── .Temperature → TempRef
+  │     ├── .FeelsLike   → FeelsLikeRef
+  │     ├── .Condition   → ConditionRef
+  │     └── .Wind        → WindRef
+  ├── .ForecastDays[]  → collection of ForecastDayRef
+  ├── .Alerts[]        → collection of AlertRef
+  └── .AirQuality      → AirQualityRef
+        └── .Pollutants → PollutantRef
+```
+
+**Reading values**
+
+| Business need | Expression through references |
+|---------------|-------------------------------|
+| Country | `WeatherReportRef.Location.Country` |
+| Wind direction | `WeatherReportRef.Current.Wind.Direction` |
+| Tomorrow’s max °C | First row of `WeatherReportRef.ForecastDays` → `Temperature.MaxCelsius` |
+| AQI category | `WeatherReportRef.AirQuality.Category` |
+| PM2.5 | `WeatherReportRef.AirQuality.Pollutants.Pm25` |
+
+**Method chaining with references**
+
+```text
+1) Execute GetByCity → assigns WeatherReportRef
+2) Load association Location     using WeatherReportRef as parent
+3) Load association Current      using WeatherReportRef as parent
+4) List association ForecastDays using WeatherReportRef as parent
+```
+
+Each step uses the **parent reference** as the join key / context. That is what “parsing” nested JSON looks like in K2: not handwritten JSON parsing, but **reference + association Load/List**.
+
+---
+
+#### Example D — Passing a reference into a subprocess / another form
+
+1. Parent process has `WeatherReportRef`.
+2. Start subprocess / open secondary form with input parameter `WeatherReportRef` (SmartObject Reference).
+3. Child form binds to the **same** reference — user sees the same weather graph without calling the API again.
+
+```text
+Parent process WeatherReportRef ──(pass by reference)──► Child form WeatherReportRef
+```
+
+If you only pass `RequestId` (Text), the child must **Load** again (another REST call). Prefer passing the SmartObject reference when the instance is already loaded.
+
+---
+
+#### Example E — Reference vs copying scalar fields
+
+**Anti-pattern (everything as Text/Number):**
+
+```text
+df_RequestId, df_City, df_Region, df_TempC, df_TempF, df_Humidity, df_Summary, ...
+```
+
+Breaks as soon as nested fields grow (wind, alerts, forecast list).
+
+**Preferred:**
+
+```text
+df_City            (Text)                  // user input
+WeatherReportRef   (SmartObject Reference) // full nested result
+df_TempC           (Number, optional)      // only if a line rule needs a simple scalar
+```
+
+Copy scalars **only** when a workflow condition cannot easily navigate the reference.
+
+---
+
+#### Example F — Workflow status POST using references
+
+When posting status back to the API, you often mix **system fields** with values from a weather reference:
+
+| API body field | Source |
+|----------------|--------|
+| `processInstanceId` | System process instance ID |
+| `folio` | Folio |
+| `status` | Outcome |
+| `dataFields.City` | `WeatherReportRef.Location.City` |
+| `dataFields.TempC` | `WeatherReportRef.Current.Temperature.Celsius` |
+| `dataFields.Aqi` | `WeatherReportRef.AirQuality.Index` |
+
+Here the SmartObject reference is the **read model** for building the JSON payload.
+
+---
+
+#### Practical rules
+
+1. **Create the reference data field** before the activity that Loads/Executes the SmartObject.
+2. **Assign the method result to the reference** (do not only map one property and discard the instance).
+3. **Bind forms and later steps to the reference**; use associations for nested objects/lists.
+4. **Pass references** between forms/activities when you need the same object; pass keys only when you intentionally want a fresh Load.
+5. **Lists** (`ForecastDays`, `Alerts`) are referenced as a collection on the parent — bind List Views to that association, not to a single scalar field.
+
+#### Quick glossary
+
+| Term | Meaning |
+|------|---------|
+| SmartObject Reference | Typed pointer to one SmartObject instance |
+| Association | Declared relationship; yields child references from a parent reference |
+| Method chaining | Sequential Load/List/Execute using prior reference outputs as inputs |
+| Key property | Identity field(s) the reference uses (e.g. `RequestId`) to Load again if needed |
 
 ---
 
