@@ -73,3 +73,5 @@ See **[docs/K2-INTEGRATION.md](docs/K2-INTEGRATION.md)** for:
 - Step-by-step Rest Service OAuth configuration
 - Parsing nested JSON with **method chaining** into a SmartForm
 - Workflow status callback
+
+**SmartObject Reference worked example:** [docs/SMARTOBJECT-REFERENCE-EXAMPLE.md](docs/SMARTOBJECT-REFERENCE-EXAMPLE.md)

@@ -20,6 +20,8 @@ It also teaches the **K2 theory** behind every artifact you configure.
 10. [End-to-end acceptance test](#10-end-to-end-acceptance-test)
 11. [Troubleshooting](#11-troubleshooting)
 
+**Worked example:** [SmartObject Reference detailed example](SMARTOBJECT-REFERENCE-EXAMPLE.md) — full Outdoor Work Weather Gate process with field mappings, form bindings, and lifecycle.
+
 ---
 
 ## 1. Solution architecture
