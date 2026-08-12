@@ -302,6 +302,8 @@ In K2 you create a process (or form) **data field** whose type is **SmartObject*
 | Easy to get out of sync after another Load | One pointer; reload updates the same logical object |
 | Hard to pass nested graphs between activities | Pass the parent reference; children stay reachable via associations |
 
+> **Full worked example:** see [SMARTOBJECT-REFERENCE-EXAMPLE.md](SMARTOBJECT-REFERENCE-EXAMPLE.md) for a complete Outdoor Work Weather Gate process (data fields, SE mappings, SmartForm bindings, list views, status POST, checklist).
+
 #### Three places you meet “references”
 
 1. **Process data field (SmartObject Reference)** — workflow memory holds a pointer to `SO Weather Report`.
