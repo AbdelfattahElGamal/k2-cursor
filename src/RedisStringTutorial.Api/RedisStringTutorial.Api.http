@@ -1,0 +1,47 @@
+@base = http://localhost:5046
+
+### Health
+GET {{base}}/health
+
+### Lab: text STRING
+PUT {{base}}/api/lab/strings
+Content-Type: application/json
+
+{
+  "key": "tutorial:user:1001:name",
+  "text": "Ada Lovelace"
+}
+
+### Lab: read
+GET {{base}}/api/lab/strings/tutorial:user:1001:name
+
+### Cache customer
+PUT {{base}}/api/cache/customers/1001?ttlSeconds=300
+Content-Type: application/json
+
+{
+  "name": "Ada",
+  "email": "ada@example.com",
+  "tier": "gold"
+}
+
+### Inventory
+PUT {{base}}/api/products/1001/stock?units=250
+POST {{base}}/api/products/1001/stock/reserve?units=3
+
+### Session
+POST {{base}}/api/sessions/abc123/exclusive?idleSeconds=1800
+Content-Type: application/json
+
+{
+  "userId": 1001,
+  "role": "member",
+  "claims": { "plan": "pro" }
+}
+
+### Rate limit
+POST {{base}}/api/rate-limits/42?limit=10&windowSeconds=60
+
+### DAU bitmap
+POST {{base}}/api/analytics/dau/2026-08-15/users/1001
+GET {{base}}/api/analytics/dau/2026-08-15/count
